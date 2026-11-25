@@ -45,6 +45,7 @@ final class LinguaPushBabelCommand
         private readonly EntityManagerInterface $em,
         private readonly LinguaClient $linguaClient,
         #[Autowire('%kernel.enabled_locales%')] private readonly array $enabledLocales = [],
+        private readonly ?\Survos\LinguaBundle\Storage\StorageSelection $storage = null,
     ) {
     }
 
@@ -101,6 +102,14 @@ final class LinguaPushBabelCommand
             $io->writeln('<comment>Strict mode: command will fail on server errors or zero acceptance.</comment>');
         }
 
+        if ($batch < 1 || $limit < 0) {
+            throw new \InvalidArgumentException('Batch must be positive and limit nonnegative.');
+        }
+        if ('str' === $mode && ($store = $this->storage?->duckdb)) {
+            $store->ensure($targetFilter ?: $this->enabledLocales);
+            $mode = 'tr';
+        }
+
         return 'tr' === $mode
             ? $this->pushFromTrStubs($io, $targetFilter, $engine, $batch, $limit, $transport, $force, $showServer, $strict)
             : $this->pushAllStr($io, $targetFilter, $engine, $batch, $limit, $transport, $force, $showServer, $strict);
@@ -121,54 +130,57 @@ final class LinguaPushBabelCommand
         bool $showServer,
         bool $strict,
     ): int {
-        [$strClass, $trClass] = $this->resolveBabelEntityClasses();
+        if ($store = $this->storage?->duckdb) {
+            $rows = $store->pending($targetFilter, $limit);
+        } else {
+            [$strClass, $trClass] = $this->resolveBabelEntityClasses();
 
-        $em = $this->em;
-        $conn = $em->getConnection();
+            $em = $this->em;
+            $conn = $em->getConnection();
 
-        $mStr = $em->getClassMetadata($strClass);
-        $mTr = $em->getClassMetadata($trClass);
+            $mStr = $em->getClassMetadata($strClass);
+            $mTr = $em->getClassMetadata($trClass);
 
-        $tStr = $mStr->getTableName();
-        $tTr = $mTr->getTableName();
+            $tStr = $mStr->getTableName();
+            $tTr = $mTr->getTableName();
 
-        $strRepo = $em->getRepository($strClass);
+            $strRepo = $em->getRepository($strClass);
 
-        // New schema field names
-        $cStrCode = $mStr->getColumnName('code');
-        $cSource = $mStr->getColumnName('source');
-        $cSrcLoc = $mStr->getColumnName('sourceLocale');
+            // New schema field names
+            $cStrCode = $mStr->getColumnName('code');
+            $cSource = $mStr->getColumnName('source');
+            $cSrcLoc = $mStr->getColumnName('sourceLocale');
 
-        $cTrStrCode = $mTr->getColumnName('strCode');
-        $cTrLoc = $mTr->getColumnName('targetLocale');
-        $cTrText = $mTr->getColumnName('text');
-        $cTrEngine = $mTr->getColumnName('engine');
+            $cTrStrCode = $mTr->getColumnName('strCode');
+            $cTrLoc = $mTr->getColumnName('targetLocale');
+            $cTrText = $mTr->getColumnName('text');
+            $cTrEngine = $mTr->getColumnName('engine');
 
-        $pf = $conn->getDatabasePlatform();
-        $q = static fn (string $id) => $pf->quoteSingleIdentifier($id);
+            $pf = $conn->getDatabasePlatform();
+            $q = static fn (string $id) => $pf->quoteSingleIdentifier($id);
 
-        $where = sprintf('(%1$s IS NULL OR %1$s = \'\')', $q($cTrText));
-        $params = [];
-        //        $params = [
-        //            'stubEngine' => self::STUB_ENGINE,
-        //        ];
-        $types = [];
+            $where = sprintf('(%1$s IS NULL OR %1$s = \'\')', $q($cTrText));
+            $params = [];
+            //        $params = [
+            //            'stubEngine' => self::STUB_ENGINE,
+            //        ];
+            $types = [];
 
-        // Only push from Babel-created stubs
-        //        $where .= sprintf(' AND %s = :stubEngine', $q($cTrEngine));
+            // Only push from Babel-created stubs
+            //        $where .= sprintf(' AND %s = :stubEngine', $q($cTrEngine));
 
-        if ([] !== $targetFilter) {
-            $where .= sprintf(' AND %s IN (:targets)', $q($cTrLoc));
-            $params['targets'] = $targetFilter;
-            $types['targets'] = ArrayParameterType::STRING;
-        }
+            if ([] !== $targetFilter) {
+                $where .= sprintf(' AND %s IN (:targets)', $q($cTrLoc));
+                $params['targets'] = $targetFilter;
+                $types['targets'] = ArrayParameterType::STRING;
+            }
 
-        $sql = sprintf(
-            // str_code rides along so the server can echo it back in the translation.completed
-            // webhook. It is OUR key for the string; without it the server can only identify a
-            // translation by its own content hash, which is what forces lingua:pull to rebuild
-            // a hash→code map on every run.
-            'SELECT %1$s.%2$s AS target_locale,
+            $sql = sprintf(
+                // str_code rides along so the server can echo it back in the translation.completed
+                // webhook. It is OUR key for the string; without it the server can only identify a
+                // translation by its own content hash, which is what forces lingua:pull to rebuild
+                // a hash→code map on every run.
+                'SELECT %1$s.%2$s AS target_locale,
                     %3$s.%4$s AS source_locale,
                     %3$s.%5$s AS original,
                     %3$s.%7$s AS str_code
@@ -176,21 +188,22 @@ final class LinguaPushBabelCommand
                JOIN %3$s ON %1$s.%6$s = %3$s.%7$s
               WHERE %8$s
               ORDER BY target_locale, source_locale, %3$s.%7$s',
-            $q($tTr),
-            $q($cTrLoc),
-            $q($tStr),
-            $q($cSrcLoc),
-            $q($cSource),
-            $q($cTrStrCode),
-            $q($cStrCode),
-            $where
-        );
+                $q($tTr),
+                $q($cTrLoc),
+                $q($tStr),
+                $q($cSrcLoc),
+                $q($cSource),
+                $q($cTrStrCode),
+                $q($cStrCode),
+                $where
+            );
 
-        if ($limit > 0) {
-            $sql .= ' LIMIT '.(int) $limit;
+            if ($limit > 0) {
+                $sql .= ' LIMIT '.(int) $limit;
+            }
+
+            $rows = $conn->executeQuery($sql, $params, $types)->fetchAllAssociative();
         }
-
-        $rows = $conn->executeQuery($sql, $params, $types)->fetchAllAssociative();
         if ([] === $rows) {
             $io->success('No untranslated StrTranslation stubs found (nothing to push).');
 

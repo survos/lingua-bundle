@@ -39,6 +39,7 @@ final class LinguaHarvestCommand
         private readonly ExtractorInterface $extractor,
         #[Autowire(service: 'translator')] private readonly TranslatorBagInterface $translator,
         #[Autowire('%kernel.project_dir%')] private readonly string $projectDir,
+        private readonly ?\Survos\LinguaBundle\Storage\StorageSelection $storage = null,
     ) {
     }
 
@@ -124,6 +125,12 @@ final class LinguaHarvestCommand
     /** @return array{int, int, int} */
     private function upsertStr(string $code, string $context, string $source, int $created, int $updated, int $unchanged, ?string $realKey = null): array
     {
+        if ($store = $this->storage?->duckdb) {
+            $existing = array_column($store->sources(), null, 'code')[$code] ?? null;
+            $store->register([$code => ['source' => $source, 'sourceLocale' => 'en', 'context' => $context, 'meta' => null !== $realKey ? ['key' => $realKey] : [], 'targetLocales' => []]]);
+
+            return [$created + (int) (null === $existing), $updated + (int) (null !== $existing && $existing['source'] !== $source), $unchanged + (int) (null !== $existing && $existing['source'] === $source)];
+        }
         $repo = $this->em->getRepository(Str::class);
         $meta = null !== $realKey ? ['key' => $realKey] : [];
 

@@ -43,6 +43,7 @@ final class LinguaSyncBabelCommand
         private readonly Connection $connection,
         #[Autowire('%kernel.enabled_locales%')] private readonly array $enabledLocales = [],
         #[Autowire('%kernel.project_dir%')] private readonly string $projectDir = '.',
+        private readonly ?\Survos\LinguaBundle\Storage\StorageSelection $storage = null,
     ) {
     }
 
@@ -200,6 +201,9 @@ final class LinguaSyncBabelCommand
      */
     private function computeCompletion(array $targets): array
     {
+        if ($store = $this->storage?->duckdb) {
+            return $store->completion($targets);
+        }
         $trTable = BabelSchema::STR_TR_TABLE;
         $localeCol = BabelSchema::STR_TR_TARGET_LOCALE;
         $textCol = BabelSchema::STR_TR_TEXT;

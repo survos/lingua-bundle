@@ -1,6 +1,6 @@
 # SurvosLinguaBundle
 
-A Symfony bundle for lingua functionality.
+Synchronize application translation requests and results with the Lingua server. Babel supplies local translated values to application entities.
 
 ## Features
 
@@ -33,13 +33,13 @@ Configure the bundle in `config/packages/lingua.yaml`:
 
 ```yaml
 survos_lingua:
-  api_key: '%env(SURVOS_LINGUA_API_KEY)%'
+  api_key: '%env(LINGUA_API_KEY)%'
 ```
 
 Or set environment variables:
 
 ```bash
-SURVOS_LINGUA_API_KEY=your_value_here
+LINGUA_API_KEY=your_value_here
 ```
 
 ## Usage
@@ -114,3 +114,56 @@ Translation sandbox routes to `ADMIN_NAVBAR_MENU`. Tabler and EZ render the
 same menu event; no application-specific listener is required. CLI/API-only
 consumers do not need menu-bundle. Menu visibility is controlled by the layout;
 it does not replace route authorization.
+
+
+## Optional local DuckDB storage (integration in progress)
+
+The default remains application-database storage. The DuckDB implementation currently
+covers Lingua harvesting, push, pull, completion checks, and inbound callbacks.
+**Babel entity registration, property hydration, catalogue loading, and translated search
+still use the application database. Do not enable this in an application yet:** the
+Babel integration must be completed first so both sides select the same store.
+
+The configuration being exercised by the storage/synchronization tests is:
+
+```yaml
+survos_lingua:
+    storage: '%env(LINGUA_STORAGE)%'
+    duckdb_path: '%env(LINGUA_DUCKDB_PATH)%'
+```
+
+```dotenv
+# .env — production stays on its existing app database
+LINGUA_STORAGE=app
+LINGUA_DUCKDB_PATH=
+
+# .env.local — once the Babel integration is available
+LINGUA_STORAGE=duckdb
+LINGUA_DUCKDB_PATH=/absolute/persistent/dummy-lingua.duckdb
+```
+
+DuckDB requires PDO DuckDB and `survos/duckdb-bundle` with `ConnectionCoordinator`.
+Neither is loaded by the app backend. Unknown backend names fail rather than silently
+falling back. The file's parent directory must already exist and be writable; keep it
+outside disposable cache/build directories and on a local filesystem. Native WAL and
+coordinated short transactions protect writers. Network calls happen after releasing
+the file lock. Every process accessing the file must use the same coordinator.
+
+The file contains two tables: `str` and `str_tr`, linked by `str_code`. Each source/target
+locale pair has one canonical translation; `engine` records provenance. Blank results
+never replace supplied text. Changing a stable catalogue key's source invalidates its
+old translations. Callback replays are idempotent and unknown local requests are skipped.
+
+Maintenance commands:
+
+- `lingua:storage:status`: selected backend and DuckDB coverage.
+- `lingua:storage:ensure es,fr`: create missing DuckDB target requests.
+- `lingua:storage:import-app`: seed an **empty** file from standard app `str`/`str_tr`
+  tables without modifying them. Existing engine variants are projected using Babel's
+  newest nonblank row preference; this is a canonical cache import, not an archival
+  export of every provider row. Custom entity/table mappings are not supported by this
+  pilot importer. It materializes the data in memory and is intended for small pilots.
+
+Switching configuration never transfers data. The app and DuckDB stores are independent.
+TermSets remain application data. There is no migration, release, or production runtime
+change implied by installing the default app backend.

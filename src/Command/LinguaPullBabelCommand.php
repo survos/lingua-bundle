@@ -28,6 +28,7 @@ final class LinguaPullBabelCommand
         private readonly EntityManagerInterface $em,
         private readonly LinguaClient $linguaClient,
         #[Autowire('%kernel.enabled_locales%')] private array $enabledLocales = [],
+        private readonly ?\Survos\LinguaBundle\Storage\StorageSelection $storage = null,
     ) {
     }
 
@@ -61,22 +62,32 @@ final class LinguaPullBabelCommand
         // "this is our stub" marker — the row is a pull candidate purely by having empty
         // text. One StrTranslation row per (str_code, target_locale) is the current
         // invariant, so there's no competing-candidate case to disambiguate here yet.
-        $qb = $this->em->createQueryBuilder()
-            ->select('t.strCode AS str_code, t.targetLocale AS locale')
-            ->from($trClass, 't')
-            ->andWhere('(t.text IS NULL OR t.text = \'\')')
-            ->orderBy('t.strCode');
-
-        if ([] !== $targetLocales) {
-            $qb->andWhere('t.targetLocale IN (:locales)')
-                ->setParameter('locales', $targetLocales);
+        if ($batch < 1 || (null !== $limit && $limit < 1)) {
+            throw new \InvalidArgumentException('Batch and explicit limit must be positive.');
         }
+        if ($store = $this->storage?->duckdb) {
+            if ($noLocaleGrouping) {
+                throw new \InvalidArgumentException('DuckDB pulls require locale grouping to assign each result to the correct locale.');
+            }
+            $rows = array_map(static fn (array $r) => ['str_code' => $r['str_code'], 'locale' => $r['target_locale']], $store->pending($targetLocales, $limit ?? 0));
+        } else {
+            $qb = $this->em->createQueryBuilder()
+                ->select('t.strCode AS str_code, t.targetLocale AS locale')
+                ->from($trClass, 't')
+                ->andWhere('(t.text IS NULL OR t.text = \'\')')
+                ->orderBy('t.strCode');
 
-        if (null !== $limit) {
-            $qb->setMaxResults($limit);
+            if ([] !== $targetLocales) {
+                $qb->andWhere('t.targetLocale IN (:locales)')
+                    ->setParameter('locales', $targetLocales);
+            }
+
+            if (null !== $limit) {
+                $qb->setMaxResults($limit);
+            }
+
+            $rows = $qb->getQuery()->getArrayResult();
         }
-
-        $rows = $qb->getQuery()->getArrayResult();
         if ([] === $rows) {
             $io->success('No untranslated rows match filters.');
 
@@ -93,13 +104,17 @@ final class LinguaPullBabelCommand
             static fn (array $r): string => (string) ($r['str_code'] ?? ''),
             $rows
         ))));
-        $strRows = $this->em->createQueryBuilder()
-            ->select('s.code AS code, s.source AS source, s.sourceLocale AS source_locale')
-            ->from($this->resolveStrClass(), 's')
-            ->andWhere('s.code IN (:codes)')
-            ->setParameter('codes', $codes)
-            ->getQuery()
-            ->getArrayResult();
+        if ($store = $this->storage?->duckdb) {
+            $strRows = $store->sources();
+        } else {
+            $strRows = $this->em->createQueryBuilder()
+                ->select('s.code AS code, s.source AS source, s.sourceLocale AS source_locale')
+                ->from($this->resolveStrClass(), 's')
+                ->andWhere('s.code IN (:codes)')
+                ->setParameter('codes', $codes)
+                ->getQuery()
+                ->getArrayResult();
+        }
 
         $sourceByCode = [];
         foreach ($strRows as $s) {
@@ -197,19 +212,23 @@ final class LinguaPullBabelCommand
                     // Stamp the real provider engine (from --engine) alongside the text —
                     // whichever engine actually produced this translation, not a placeholder.
                     // Skip the SET when $engine is unknown rather than clobber it with null.
-                    $dql = 'UPDATE '.$trClass.' t
+                    if ($store = $this->storage?->duckdb) {
+                        $affected = (int) $store->apply($strCode, $locale, $translated, $engine);
+                    } else {
+                        $dql = 'UPDATE '.$trClass.' t
                             SET t.text = :text'.(null !== $engine ? ', t.engine = :engine' : '').'
                             WHERE t.strCode = :strCode AND t.targetLocale = :locale';
 
-                    $q = $this->em->createQuery($dql);
-                    $q->setParameter('text', $translated);
-                    $q->setParameter('strCode', $strCode);
-                    $q->setParameter('locale', $locale);
-                    if (null !== $engine) {
-                        $q->setParameter('engine', $engine);
-                    }
+                        $q = $this->em->createQuery($dql);
+                        $q->setParameter('text', $translated);
+                        $q->setParameter('strCode', $strCode);
+                        $q->setParameter('locale', $locale);
+                        if (null !== $engine) {
+                            $q->setParameter('engine', $engine);
+                        }
 
-                    $affected = (int) $q->execute();
+                        $affected = (int) $q->execute();
+                    }
                     if ($affected > 0) {
                         $updated += $affected;
                     }
@@ -217,7 +236,9 @@ final class LinguaPullBabelCommand
                     $progress->advance(1);
                 }
 
-                $this->em->clear();
+                if (!$this->storage?->duckdb) {
+                    $this->em->clear();
+                }
             }
         }
 

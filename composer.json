@@ -36,7 +36,9 @@
         "symfony/messenger": "^7.4||^8.1"
     },
     "suggest": {
-        "symfony/messenger": "Required to actually receive translation.completed — the webhook endpoint dispatches a ConsumeRemoteEventMessage."
+        "symfony/messenger": "Required to actually receive translation.completed \u2014 the webhook endpoint dispatches a ConsumeRemoteEventMessage.",
+        "survos/duckdb-bundle": "Required only for storage: duckdb; must provide ConnectionCoordinator (coordinated PDO access).",
+        "ext-pdo_duckdb": "Required only for storage: duckdb."
     },
     "autoload": {
         "psr-4": {

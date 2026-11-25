@@ -4,13 +4,9 @@ declare(strict_types=1);
 
 namespace Survos\LinguaBundle;
 
-use Survos\LinguaBundle\Command\LinguaDemoCommand;
+use Survos\Kit\AbstractSurvosBundle;
+use Survos\Kit\SurvosKitBundle;
 use Survos\LinguaBundle\Command\LinguaHarvestCommand;
-use Survos\LinguaBundle\Command\LinguaHarvestMessagesCommand;
-use Survos\LinguaBundle\Command\LinguaHarvestRoutesCommand;
-use Survos\LinguaBundle\Command\LinguaPullBabelCommand;
-use Survos\LinguaBundle\Command\LinguaPushBabelCommand;
-use Survos\LinguaBundle\Command\LinguaSyncBabelCommand;
 use Survos\LinguaBundle\Controller\LinguaController;
 use Survos\LinguaBundle\Controller\LinguaSandboxController;
 use Survos\LinguaBundle\RemoteEvent\TranslationRemoteEventConsumer;
@@ -22,14 +18,21 @@ use Survos\LinguaBundle\Twig\Extension\LinguaExtension;
 use Survos\LinguaBundle\Webhook\LinguaWebhookRequestParser;
 use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
+use Symfony\Component\DependencyInjection\Kernel\RequiredBundle;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
-use Symfony\Component\HttpKernel\Bundle\AbstractBundle;
 use Symfony\Component\Routing\Loader\Configurator\RoutingConfigurator;
 
-final class SurvosLinguaBundle extends AbstractBundle
+#[RequiredBundle(SurvosKitBundle::class)]
+// Symfony\Component\HttpKernel\Bundle\Bundle <-- Flex auto-registration marker (see Survos\Kit\AbstractSurvosBundle)
+final class SurvosLinguaBundle extends AbstractSurvosBundle
 {
     public function loadExtension(array $config, ContainerConfigurator $container, ContainerBuilder $builder): void
     {
+        parent::loadExtension($config, $container, $builder);
+        $builder->autowire(Storage\StorageSelection::class)
+            ->setArgument('$storage', $config['storage'])
+            ->setArgument('$duckdbPath', $config['duckdb_path']);
+
         // Configuration is resolved HERE, once, and handed to services as explicit typed
         // arguments. Services do not read env vars: no #[Autowire('%env(...)%')] in a
         // constructor, and no opaque $config array for a service to fish keys out of at call
@@ -102,16 +105,6 @@ final class SurvosLinguaBundle extends AbstractBundle
                 ->setAutoconfigured(true);
         }
 
-        // Commands
-        foreach ([LinguaDemoCommand::class, LinguaHarvestMessagesCommand::class, LinguaHarvestRoutesCommand::class,
-            LinguaPushBabelCommand::class, LinguaPullBabelCommand::class, LinguaSyncBabelCommand::class] as $commandClass) {
-            $builder->register($commandClass)
-                ->setAutowired(true)
-                ->setAutoconfigured(true)
-                ->setPublic(true)
-                ->addTag('console.command');
-        }
-
         // Shared harvest implementation, invoked by separate commands for Symfony 7.4 support.
         $builder->autowire(LinguaHarvestCommand::class);
 
@@ -133,6 +126,8 @@ final class SurvosLinguaBundle extends AbstractBundle
     {
         $definition->rootNode()
             ->children()
+                ->scalarNode('storage')->defaultValue('app')->info('Local translation storage: app (default) or duckdb. Resolved at runtime for env overrides.')->end()
+                ->scalarNode('duckdb_path')->defaultValue('')->info('Absolute persistent DuckDB file path. Required only for storage: duckdb. Parent directory must exist.')->end()
                 ->scalarNode('server')
                     ->info('Base URI of the lingua server. Empty falls back to '.LinguaClient::DEFAULT_SERVER.'.')
                     ->defaultValue('%env(default::LINGUA_BASE_URI)%')

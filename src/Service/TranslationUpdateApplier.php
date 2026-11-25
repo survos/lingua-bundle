@@ -44,6 +44,7 @@ final class TranslationUpdateApplier
         private readonly EntityManagerInterface $em,
         private readonly EventDispatcherInterface $dispatcher,
         private readonly LoggerInterface $logger,
+        private readonly ?\Survos\LinguaBundle\Storage\StorageSelection $storage = null,
     ) {
     }
 
@@ -54,6 +55,26 @@ final class TranslationUpdateApplier
      */
     public function applyBatch(array $updates): array
     {
+        if ($store = $this->storage?->duckdb) {
+            $applied = $skipped = 0;
+            $changed = [];
+            foreach ($updates as $update) {
+                $result = $update->isUsable() ? $store->apply($update->ref, $update->targetLocale, $update->text, $update->engine) : null;
+                if (null === $result) {
+                    ++$skipped;
+                } else {
+                    ++$applied;
+                    if ($result) {
+                        $changed[] = $update;
+                    }
+                }
+            }
+            if ($changed) {
+                $this->dispatcher->dispatch(new TranslationUpdatedEvent($changed));
+            }
+
+            return ['applied' => $applied, 'changed' => count($changed), 'skipped' => $skipped];
+        }
         $class = $this->translationClass();
         $repository = $this->em->getRepository($class);
 
