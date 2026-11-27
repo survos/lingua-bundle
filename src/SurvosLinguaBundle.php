@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Survos\LinguaBundle;
 
 use Survos\Kit\AbstractSurvosBundle;
+use Survos\Kit\Routing\ConfigurableRoutesInterface;
 use Survos\Kit\SurvosKitBundle;
+use Survos\Kit\Traits\HasConfigurableRoutes;
 use Survos\LinguaBundle\Command\LinguaHarvestCommand;
 use Survos\LinguaBundle\Controller\LinguaController;
 use Survos\LinguaBundle\Controller\LinguaSandboxController;
@@ -20,12 +22,13 @@ use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Kernel\RequiredBundle;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
-use Symfony\Component\Routing\Loader\Configurator\RoutingConfigurator;
 
 #[RequiredBundle(SurvosKitBundle::class)]
 // Symfony\Component\HttpKernel\Bundle\Bundle <-- Flex auto-registration marker (see Survos\Kit\AbstractSurvosBundle)
-final class SurvosLinguaBundle extends AbstractSurvosBundle
+final class SurvosLinguaBundle extends AbstractSurvosBundle implements ConfigurableRoutesInterface
 {
+    use HasConfigurableRoutes;
+
     public function loadExtension(array $config, ContainerConfigurator $container, ContainerBuilder $builder): void
     {
         parent::loadExtension($config, $container, $builder);
@@ -115,15 +118,9 @@ final class SurvosLinguaBundle extends AbstractSurvosBundle
             ->setPublic(false);
     }
 
-    public function configureRoutes(RoutingConfigurator $routes): void
-    {
-        // Import attribute routes from this bundle’s Controller directory
-        $routes->import(__DIR__.'/Controller/', 'attribute');
-        // e.g., to prefix: ->prefix('/_lingua')
-    }
-
     public function configure(DefinitionConfigurator $definition): void
     {
+        $this->addRouteOptions($definition->rootNode()->children(), '');
         $definition->rootNode()
             ->children()
                 ->scalarNode('storage')->defaultValue('app')->info('Local translation storage: app (default) or duckdb. Resolved at runtime for env overrides.')->end()
