@@ -19,7 +19,9 @@ final class LinguaHarvestMessagesCommand
         SymfonyStyle $io,
         #[Option('Comma-separated domains to harvest (allowlist -- default: messages,system). Never point this at a vendor bundle\'s own domain.')]
         ?string $domains = null,
+        #[Option('Engine for the new translation rows (e.g. "lecto-v2" for short UI labels). Default: survos_lingua.engine.')]
+        ?string $engine = null,
     ): int {
-        return $this->harvester->harvestMessages($io, $domains);
+        return $this->harvester->harvestMessages($io, $domains, $engine);
     }
 }

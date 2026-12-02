@@ -6,6 +6,7 @@ namespace Survos\LinguaBundle\Command;
 
 use Doctrine\ORM\EntityManagerInterface;
 use Survos\BabelBundle\Entity\Str;
+use Survos\BabelBundle\Entity\StrTranslation;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Style\SymfonyStyle;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
@@ -40,10 +41,33 @@ final class LinguaHarvestCommand
         #[Autowire(service: 'translator')] private readonly TranslatorBagInterface $translator,
         #[Autowire('%kernel.project_dir%')] private readonly string $projectDir,
         private readonly ?\Survos\LinguaBundle\Storage\StorageSelection $storage = null,
+        #[Autowire('%kernel.enabled_locales%')] private readonly array $enabledLocales = [],
     ) {
     }
 
-    public function harvestRoutes(SymfonyStyle $io): int
+    /**
+     * The STR_TR rows for every enabled locale other than the source, carrying the engine that should
+     * translate them. Persisted through the ORM, so the str_tr workflow's `next` queues their dispatch.
+     */
+    private function ensureTargets(string $code, string $sourceLocale, ?string $engine): void
+    {
+        $have = [];
+        foreach ($this->em->getRepository(StrTranslation::class)->findBy(['strCode' => $code]) as $tr) {
+            $have[$tr->targetLocale] = true;
+        }
+        foreach ($this->enabledLocales as $locale) {
+            if ($locale === $sourceLocale || isset($have[$locale])) {
+                continue;
+            }
+            $tr = new StrTranslation();
+            $tr->strCode = $code;
+            $tr->targetLocale = $locale;
+            $tr->engine = $engine;
+            $this->em->persist($tr);
+        }
+    }
+
+    public function harvestRoutes(SymfonyStyle $io, ?string $engine = null): int
     {
         [$created, $updated, $unchanged] = [0, 0, 0];
 
@@ -55,7 +79,7 @@ final class LinguaHarvestCommand
             $label = str_replace('app_', '', $name);
             $label = u($label)->snake()->replace('_', ' ')->title()->toString();
 
-            [$created, $updated, $unchanged] = $this->upsertStr($name, 'routing', $label, $created, $updated, $unchanged);
+            [$created, $updated, $unchanged] = $this->upsertStr($name, 'routing', $label, $created, $updated, $unchanged, engine: $engine);
         }
 
         $this->em->flush();
@@ -68,6 +92,7 @@ final class LinguaHarvestCommand
     public function harvestMessages(
         SymfonyStyle $io,
         ?string $domains = null,
+        ?string $engine = null,
     ): int {
         $allowedDomains = null !== $domains
             ? array_values(array_filter(array_map('trim', explode(',', $domains))))
@@ -105,7 +130,7 @@ final class LinguaHarvestCommand
                 if (\strlen($code) > 64) {
                     $code = $domain.':'.hash('xxh3', $key);
                 }
-                [$created, $updated, $unchanged] = $this->upsertStr($code, $domain, $text, $created, $updated, $unchanged, $key);
+                [$created, $updated, $unchanged] = $this->upsertStr($code, $domain, $text, $created, $updated, $unchanged, $key, $engine);
             }
         }
 
@@ -123,7 +148,7 @@ final class LinguaHarvestCommand
     }
 
     /** @return array{int, int, int} */
-    private function upsertStr(string $code, string $context, string $source, int $created, int $updated, int $unchanged, ?string $realKey = null): array
+    private function upsertStr(string $code, string $context, string $source, int $created, int $updated, int $unchanged, ?string $realKey = null, ?string $engine = null): array
     {
         if ($store = $this->storage?->duckdb) {
             $existing = array_column($store->sources(), null, 'code')[$code] ?? null;
@@ -151,6 +176,7 @@ final class LinguaHarvestCommand
         } else {
             ++$unchanged;
         }
+        $this->ensureTargets($code, 'en', $engine);
 
         return [$created, $updated, $unchanged];
     }
