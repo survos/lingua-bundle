@@ -10,6 +10,7 @@ use Survos\BabelBundle\Entity\StrTranslation as BabelStrTranslation;
 use Survos\Lingua\Core\Identity\HashUtil;
 use Survos\LinguaBundle\Service\LinguaCall;
 use Survos\LinguaBundle\Service\LinguaClient;
+use Survos\LinguaBundle\Workflow\StrTrWorkflow;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Attribute\Option;
 use Symfony\Component\Console\Command\Command;
@@ -20,23 +21,47 @@ use Symfony\Component\DependencyInjection\Attribute\Autowire;
 #[AsCommand(
     'lingua:pull',
     'Pull babel translations by source key into StrTranslation.',
-    aliases: ['babel:pull'],
 )]
 final class LinguaPullBabelCommand
 {
     public function __construct(
         private readonly EntityManagerInterface $em,
         private readonly LinguaClient $linguaClient,
+        private readonly StrTrWorkflow $workflow,
         #[Autowire('%kernel.enabled_locales%')] private array $enabledLocales = [],
         private readonly ?\Survos\LinguaBundle\Storage\StorageSelection $storage = null,
     ) {
+    }
+
+    /**
+     * Write pulled texts and apply "translate". The engine is stamped only when --engine named it
+     * (then it is the producer); otherwise the row keeps the engine it requested.
+     *
+     * @param array<string, string> $fills strCode => text
+     */
+    private function fill(string $trClass, string $locale, array $fills, ?string $engine): int
+    {
+        $n = 0;
+        foreach ($this->em->getRepository($trClass)->findBy(['strCode' => array_keys($fills), 'targetLocale' => $locale]) as $row) {
+            $row->text = $fills[$row->strCode];
+            if (null !== $engine) {
+                $row->engine = $engine;
+            }
+            $row->updatedAt = new \DateTimeImmutable();
+            $this->workflow->arrive($row);
+            ++$n;
+        }
+        $this->em->flush();
+        $this->em->clear();
+
+        return $n;
     }
 
     public function __invoke(
         SymfonyStyle $io,
         #[Option('Target locales (comma/space separated). Defaults to enabled_locales.')]
         ?string $targets = null,
-        #[Option('Provider engine to pass to Lingua (e.g. "libre", "deepl").')]
+        #[Option('Only take translations from this engine (debugging). Default: whatever the server has, its best.')]
         ?string $engine = null,
         #[Option('Batch size (keys per request).', shortcut: 'b')]
         int $batch = 500,
@@ -47,6 +72,10 @@ final class LinguaPullBabelCommand
     ): int {
         $trClass = $this->resolveBabelTrClass();
         $targetLocales = $this->parseTargets($targets);
+        // No default engine filter: the server may answer with a better engine than the one requested
+        // (lecto over libre), and that answer is the one we want. The pull response does not say which
+        // engine produced a text, so without --engine the row keeps the engine it requested; the results
+        // queue path (TranslationUpdateApplier) records the actual producer.
 
         $io->title('Lingua ⇄ Babel: PULL by source key');
         $io->writeln('Target locales: <info>'.($targetLocales ? implode(', ', $targetLocales) : '(all)').'</info>');
@@ -134,9 +163,12 @@ final class LinguaPullBabelCommand
             }
             $loc = '' !== $loc ? HashUtil::normalizeLocale($loc) : '';
             $hash = HashUtil::calcSourceKey($sourceByCode[$key]['source'], $sourceByCode[$key]['sourceLocale']);
-            $codeByHash[$hash] = $key;
-            $byLocale[$noLocaleGrouping ? '' : $loc][] = $hash;
+            // One server hash can stand for several local codes: the same text registered in two
+            // contexts (a "beauty" category and a "beauty" tag). Fill every one of them.
+            $codeByHash[$hash][$key] = true;
+            $byLocale[$noLocaleGrouping ? '' : $loc][$hash] = $hash;
         }
+        $byLocale = array_map('array_values', $byLocale);
 
         if ([] === $byLocale) {
             $io->success('No untranslated rows after normalization.');
@@ -195,13 +227,13 @@ final class LinguaPullBabelCommand
                     continue;
                 }
 
+                $fills = []; // strCode => text, applied through the workflow after the chunk
                 foreach ($chunk as $hash) {
                     if (!array_key_exists($hash, $map) || !isset($codeByHash[$hash])) {
                         $progress->advance(1);
                         continue;
                     }
 
-                    $strCode = $codeByHash[$hash];
                     $translated = $map[$hash];
                     $translated = is_string($translated) ? $translated : (string) $translated;
                     if ('' === $translated) {
@@ -209,35 +241,19 @@ final class LinguaPullBabelCommand
                         continue;
                     }
 
-                    // Stamp the real provider engine (from --engine) alongside the text —
-                    // whichever engine actually produced this translation, not a placeholder.
-                    // Skip the SET when $engine is unknown rather than clobber it with null.
-                    if ($store = $this->storage?->duckdb) {
-                        $affected = (int) $store->apply($strCode, $locale, $translated, $engine);
-                    } else {
-                        $dql = 'UPDATE '.$trClass.' t
-                            SET t.text = :text'.(null !== $engine ? ', t.engine = :engine' : '').'
-                            WHERE t.strCode = :strCode AND t.targetLocale = :locale';
-
-                        $q = $this->em->createQuery($dql);
-                        $q->setParameter('text', $translated);
-                        $q->setParameter('strCode', $strCode);
-                        $q->setParameter('locale', $locale);
-                        if (null !== $engine) {
-                            $q->setParameter('engine', $engine);
+                    foreach (array_keys($codeByHash[$hash]) as $strCode) {
+                        if ($store = $this->storage?->duckdb) {
+                            $updated += (int) $store->apply($strCode, $locale, $translated, $engine);
+                        } else {
+                            $fills[$strCode] = $translated;
                         }
-
-                        $affected = (int) $q->execute();
-                    }
-                    if ($affected > 0) {
-                        $updated += $affected;
                     }
 
                     $progress->advance(1);
                 }
 
-                if (!$this->storage?->duckdb) {
-                    $this->em->clear();
+                if ([] !== $fills) {
+                    $updated += $this->fill($trClass, $locale, $fills, $engine);
                 }
             }
         }

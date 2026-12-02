@@ -21,6 +21,7 @@ final class LinguaClient
     // different path. Contracts carries the same values; they are checked, not shared.
     public const ROUTE_BATCH = '/batch-translate';
     public const ROUTE_PULL = '/babel/pull';
+    public const ROUTE_ENGINES = '/api/translation-engines';
 
     public const DEFAULT_SERVER = 'https://lingua.survos.com';
 
@@ -76,8 +77,16 @@ final class LinguaClient
          * lingua:pull remains the way to collect results.
          */
         private readonly ?string $callbackUrl = null,
+        /**
+         * The engine this app asks for when a request names none (survos_lingua.engine, LINGUA_ENGINE).
+         * A server-side engine name such as "lecto" -- see engines(). Null leaves the choice to the
+         * server. Requests only: pulls take whatever the server has, which may be a better engine.
+         */
+        private readonly ?string $defaultEngineName = null,
     ) {
     }
+
+    public ?string $defaultEngine { get => '' !== (string) $this->defaultEngineName ? $this->defaultEngineName : null; }
 
     public string $protocol {
         get => self::PROTOCOL_RPC === $this->protocolName ? self::PROTOCOL_RPC : self::PROTOCOL_REST;
@@ -204,6 +213,7 @@ final class LinguaClient
      */
     public function pullBabelByHashes(array $hashes, ?string $locale = null, ?string $engine = null): array
     {
+        // No default engine here: null asks for whatever the server has (its best).
         $hashes = array_values(array_unique(array_filter(array_map('strval', $hashes))));
         if ([] === $hashes) {
             return [];
@@ -336,6 +346,32 @@ final class LinguaClient
         ));
 
         return $out;
+    }
+
+    /**
+     * Engine names the server offers, for pickers such as the sandbox.
+     *
+     * The server owns engine configuration, so the client asks rather than keeping its own list.
+     * Throws when the server cannot answer; callers decide whether that is fatal.
+     *
+     * @return list<string>
+     */
+    public function engines(): array
+    {
+        $response = $this->http->request('GET', $this->baseUri.self::ROUTE_ENGINES, [
+            'headers' => $this->headers(),
+            'timeout' => $this->timeout,
+            'proxy' => $this->proxy,
+        ]);
+
+        $engines = [];
+        foreach ($response->toArray() as $row) {
+            if (\is_array($row) && \is_string($row['engine'] ?? null) && '' !== $row['engine']) {
+                $engines[] = $row['engine'];
+            }
+        }
+
+        return $engines;
     }
 
     /** @param list<string> $texts */
@@ -534,7 +570,7 @@ final class LinguaClient
             'source' => $req->source,
             'target' => $req->target,
             'texts' => $req->texts,
-            'engine' => $req->engine,
+            'engine' => $req->engine ?? $this->defaultEngine,
             'insertNewStrings' => $req->insertNewStrings,
             'forceDispatch' => $req->forceDispatch,
             'transport' => $req->transport,

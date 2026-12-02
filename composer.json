@@ -27,8 +27,10 @@
         "survos/lingua-core": "^2.5",
         "survos/babel-bundle": "^2.10",
         "survos/kit-bundle": "^2.6",
+        "survos/workflow-messenger-bundle": "^2.42",
         "symfony/remote-event": "^7.4||^8.1",
-        "symfony/webhook": "^7.4||^8.1"
+        "symfony/webhook": "^7.4||^8.1",
+        "symfony/workflow": "^8.2"
     },
     "require-dev": {
         "symfony/phpunit-bridge": "^7.4||^8.1",

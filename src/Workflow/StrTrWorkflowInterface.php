@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Survos\LinguaBundle\Workflow;
 
+/** @deprecated Use {@see StrTrWorkflow}, the registered "str_tr" workflow and its PLACE_/TRANSITION_ constants. */
 interface StrTrWorkflowInterface
 {
     public const PLACE_NEW = 'new';

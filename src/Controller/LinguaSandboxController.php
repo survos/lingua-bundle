@@ -40,7 +40,8 @@ final class LinguaSandboxController extends AbstractController
         $defaults = [
             'source' => (string) ($params['source'] ?? 'en'),
             'target' => (string) ($params['target'] ?? 'es'),
-            'engine' => (string) ($params['engine'] ?? 'libre'),
+            // Blank = the server's default engine.
+            'engine' => (string) ($params['engine'] ?? ''),
             'textsRaw' => (string) ($params['texts'] ?? "hello\nSave\nFile"),
 
             'insertNewStrings' => filter_var($params['insertNewStrings'] ?? true, FILTER_VALIDATE_BOOL),
@@ -98,9 +99,23 @@ final class LinguaSandboxController extends AbstractController
             }
         }
 
+        // A sandbox must still open when the server cannot list its engines: show why, and
+        // fall back to a free-text engine field.
+        $engines = [];
+        $enginesError = null;
+        try {
+            $engines = $this->client->engines();
+        } catch (\Throwable $e) {
+            $enginesError = $e->getMessage();
+        }
+
         return $this->render('@SurvosLingua/lingua/sandbox.html.twig', [
             'defaults' => $defaults,
             'result' => $result,
+            'engines' => $engines,
+            'enginesError' => $enginesError,
+            'server' => $this->client->baseUri,
+            'defaultEngine' => $this->client->defaultEngine,
         ]);
     }
 }

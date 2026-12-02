@@ -45,6 +45,7 @@ final class TranslationUpdateApplier
         private readonly EventDispatcherInterface $dispatcher,
         private readonly LoggerInterface $logger,
         private readonly ?\Survos\LinguaBundle\Storage\StorageSelection $storage = null,
+        private readonly ?\Survos\LinguaBundle\Workflow\StrTrWorkflow $workflow = null,
     ) {
     }
 
@@ -122,8 +123,13 @@ final class TranslationUpdateApplier
                 $changed = true;
             }
 
+            // Arriving text walks the row to "translated" through the graph. A corrected text for an
+            // already translated row only updates it.
+            if (null !== $this->workflow && \Survos\LinguaBundle\Workflow\StrTrWorkflow::PLACE_TRANSLATED !== $row->marking) {
+                $changed = $this->workflow->arrive($row) || $changed;
+            }
+
             if ($changed) {
-                $row->status = $row::STATUS_TRANSLATED;
                 $row->updatedAt = new \DateTimeImmutable('now');
                 $changedUpdates[] = $update;
             }

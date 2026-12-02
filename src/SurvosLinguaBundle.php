@@ -18,12 +18,18 @@ use Survos\LinguaBundle\Service\LinguaClient;
 use Survos\LinguaBundle\Service\TranslationUpdateApplier;
 use Survos\LinguaBundle\Twig\Extension\LinguaExtension;
 use Survos\LinguaBundle\Webhook\LinguaWebhookRequestParser;
+use Survos\WorkflowMessengerBundle\SurvosWorkflowMessengerBundle;
 use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Kernel\RequiredBundle;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
+use Symfony\Component\Workflow\WorkflowBundle;
 
 #[RequiredBundle(SurvosKitBundle::class)]
+// The "str_tr" workflow (Workflow\StrTrWorkflow) is declared with Symfony 8.2's #[AsWorkflow]; its
+// "dispatch" transition runs async on lingua.dispatch through workflow-messenger, like media.dispatch.
+#[RequiredBundle(WorkflowBundle::class)]
+#[RequiredBundle(SurvosWorkflowMessengerBundle::class)]
 // Symfony\Component\HttpKernel\Bundle\Bundle <-- Flex auto-registration marker (see Survos\Kit\AbstractSurvosBundle)
 final class SurvosLinguaBundle extends AbstractSurvosBundle implements ConfigurableRoutesInterface
 {
@@ -32,6 +38,16 @@ final class SurvosLinguaBundle extends AbstractSurvosBundle implements Configura
     public function loadExtension(array $config, ContainerConfigurator $container, ContainerBuilder $builder): void
     {
         parent::loadExtension($config, $container, $builder);
+
+        // Autoconfigured so #[AsWorkflow] registers the "str_tr" workflow for every app; public so
+        // console commands and tests can fetch it.
+        $builder->autowire(Workflow\StrTrWorkflow::class)
+            ->setAutoconfigured(true)
+            ->setPublic(true);
+        // Kicks off babel's raw-SQL rows and sends each dispatch batch to lingua.
+        $builder->autowire(Workflow\StrTrDispatchListener::class)
+            ->setAutoconfigured(true);
+
         $builder->autowire(Storage\StorageSelection::class)
             ->setArgument('$storage', $config['storage'])
             ->setArgument('$duckdbPath', $config['duckdb_path']);
@@ -52,6 +68,7 @@ final class SurvosLinguaBundle extends AbstractSurvosBundle implements Configura
             ->setArgument('$proxyUrl', $config['proxy'] ?: null)
             ->setArgument('$protocolName', $config['protocol'] ?: LinguaClient::PROTOCOL_REST)
             ->setArgument('$callbackUrl', $config['callback_url'] ?: null)
+            ->setArgument('$defaultEngineName', $config['engine'])
             ->setPublic(true);
 
         // Shared-secret check for the server side. The same bundle is installed on lingua and
@@ -128,6 +145,11 @@ final class SurvosLinguaBundle extends AbstractSurvosBundle implements Configura
                 ->scalarNode('server')
                     ->info('Base URI of the lingua server. Empty falls back to '.LinguaClient::DEFAULT_SERVER.'.')
                     ->defaultValue('%env(default::LINGUA_BASE_URI)%')
+                ->end()
+                ->scalarNode('engine')
+                    ->info('Engine to request when a push or pull names none: a lingua server engine name such as '
+                        .'"lecto" or "libre" (GET /api/translation-engines lists them). Empty = the server default.')
+                    ->defaultValue('%env(default::LINGUA_ENGINE)%')
                 ->end()
                 ->scalarNode('api_key')
                     ->info('Shared secret for the lingua API -- NOT babel/LibreTranslate, which needs no key. '

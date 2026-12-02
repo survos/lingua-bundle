@@ -15,8 +15,18 @@
                     <input class="form-control" name="target" value="{{ defaults.target }}" placeholder="es or es,fr,pt">
                 </div>
                 <div class="col-md-3">
-                    <label class="form-label">Engine</label>
-                    <input class="form-control" name="engine" value="{{ defaults.engine }}" placeholder="libre, deepl, ...">
+                    <label class="form-label" for="engine">Engine</label>
+                    {% if engines %}
+                        <select class="form-select" id="engine" name="engine">
+                            <option value="" {{ defaults.engine == '' ? 'selected' }}>(default: {{ defaultEngine ?? 'server picks' }})</option>
+                            {% for e in engines %}
+                                <option value="{{ e }}" {{ defaults.engine == e ? 'selected' }}>{{ e }}</option>
+                            {% endfor %}
+                        </select>
+                    {% else %}
+                        <input class="form-control" id="engine" name="engine" value="{{ defaults.engine }}" placeholder="blank = {{ defaultEngine ?? 'server default' }}">
+                        <div class="form-text text-danger">Could not list engines from {{ server }}{% if enginesError %}: {{ enginesError }}{% endif %}</div>
+                    {% endif %}
                 </div>
             </div>
 

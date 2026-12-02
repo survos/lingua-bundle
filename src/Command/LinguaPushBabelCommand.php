@@ -11,6 +11,7 @@ use Survos\BabelBundle\Entity\StrTranslation as BabelStrTranslation;
 use Survos\Lingua\Contracts\Dto\BatchRequest;
 use Survos\LinguaBundle\Service\LinguaCall;
 use Survos\LinguaBundle\Service\LinguaClient;
+use Survos\LinguaBundle\Workflow\StrTrWorkflow;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Attribute\Option;
 use Symfony\Component\Console\Command\Command;
@@ -20,7 +21,6 @@ use Symfony\Component\DependencyInjection\Attribute\Autowire;
 #[AsCommand(
     'lingua:push',
     'Push translation requests to Lingua. Default: push only untranslated StrTranslation stubs (grouped by locale).',
-    aliases: ['babel:push'],
     help: <<<'HELP'
 LINGUA PUSH (Babel-aware)
 
@@ -39,14 +39,33 @@ HELP
 )]
 final class LinguaPushBabelCommand
 {
-    private const string STUB_ENGINE = 'babel';
-
     public function __construct(
         private readonly EntityManagerInterface $em,
         private readonly LinguaClient $linguaClient,
+        private readonly StrTrWorkflow $workflow,
         #[Autowire('%kernel.enabled_locales%')] private readonly array $enabledLocales = [],
         private readonly ?\Survos\LinguaBundle\Storage\StorageSelection $storage = null,
     ) {
+    }
+
+    /** Apply "dispatch" to the rows lingua accepted: still blank, in this target locale. */
+    private function markDispatched(string $trClass, string $targetLocale, array $codes): int
+    {
+        $codes = array_values(array_filter($codes, static fn ($c) => '' !== (string) $c));
+        if ([] === $codes) {
+            return 0;
+        }
+        $n = 0;
+        foreach ($this->em->getRepository($trClass)->findBy(['strCode' => $codes, 'targetLocale' => $targetLocale]) as $row) {
+            if ($this->workflow->can($row, StrTrWorkflow::TRANSITION_DISPATCH)) {
+                $this->workflow->apply($row, StrTrWorkflow::TRANSITION_DISPATCH);
+                ++$n;
+            }
+        }
+        $this->em->flush();
+        $this->em->clear();
+
+        return $n;
     }
 
     public function __invoke(
@@ -55,7 +74,7 @@ final class LinguaPushBabelCommand
         string $mode = 'tr',
         #[Option('Target locales filter (comma/space separated). In "tr" mode this restricts which locales are pushed.')]
         ?string $targets = null,
-        #[Option('Preferred translation engine (e.g. "libre", "deepl").')]
+        #[Option('Engine to request (e.g. "lecto"). Default: survos_lingua.engine (LINGUA_ENGINE), else the server default.')]
         ?string $engine = null,
         #[Option('Batch size for Lingua requests.', shortcut: 'b')]
         int $batch = 200,
@@ -82,6 +101,11 @@ final class LinguaPushBabelCommand
         if ($enqueue && null === $transport) {
             $transport = 'async';
         }
+        // Each row carries the engine its code asked for (#[Translatable(engine:)], TermRegistry).
+        // --engine overrides them all (debugging); rows without one use survos_lingua.engine.
+        if (null === $engine && null === $this->linguaClient->defaultEngine) {
+            $io->note('Rows that name no engine go to the server default (no --engine, no LINGUA_ENGINE).');
+        }
 
         $targetFilter = $this->parseTargets($targets);
 
@@ -92,9 +116,9 @@ final class LinguaPushBabelCommand
             $io->writeln(sprintf('Limit: <info>%d</info>', $limit));
         }
         $io->writeln('Transport: <info>'.($transport ?? '(none)').'</info>  Force: <info>'.($force ? 'true' : 'false').'</info>');
-        if ($engine) {
-            $io->writeln('Engine: <info>'.$engine.'</info>');
-        }
+        $io->writeln(null !== $engine
+            ? 'Engine: <info>'.$engine.'</info> (override for every row)'
+            : 'Engine: per row; default <info>'.($this->linguaClient->defaultEngine ?? 'server').'</info>');
         if ([] !== $targetFilter) {
             $io->writeln('Target filter: <info>'.implode(', ', $targetFilter).'</info>');
         }
@@ -130,6 +154,7 @@ final class LinguaPushBabelCommand
         bool $showServer,
         bool $strict,
     ): int {
+        $trClass = null; // set for app storage; markings are moved only there
         if ($store = $this->storage?->duckdb) {
             $rows = $store->pending($targetFilter, $limit);
         } else {
@@ -159,15 +184,10 @@ final class LinguaPushBabelCommand
             $pf = $conn->getDatabasePlatform();
             $q = static fn (string $id) => $pf->quoteSingleIdentifier($id);
 
+            // A row needs translating when it has no text; engine is not a stub marker.
             $where = sprintf('(%1$s IS NULL OR %1$s = \'\')', $q($cTrText));
             $params = [];
-            //        $params = [
-            //            'stubEngine' => self::STUB_ENGINE,
-            //        ];
             $types = [];
-
-            // Only push from Babel-created stubs
-            //        $where .= sprintf(' AND %s = :stubEngine', $q($cTrEngine));
 
             if ([] !== $targetFilter) {
                 $where .= sprintf(' AND %s IN (:targets)', $q($cTrLoc));
@@ -183,7 +203,8 @@ final class LinguaPushBabelCommand
                 'SELECT %1$s.%2$s AS target_locale,
                     %3$s.%4$s AS source_locale,
                     %3$s.%5$s AS original,
-                    %3$s.%7$s AS str_code
+                    %3$s.%7$s AS str_code,
+                    %1$s.%9$s AS engine
                FROM %1$s
                JOIN %3$s ON %1$s.%6$s = %3$s.%7$s
               WHERE %8$s
@@ -195,7 +216,8 @@ final class LinguaPushBabelCommand
                 $q($cSource),
                 $q($cTrStrCode),
                 $q($cStrCode),
-                $where
+                $where,
+                $q($cTrEngine),
             );
 
             if ($limit > 0) {
@@ -210,11 +232,12 @@ final class LinguaPushBabelCommand
             return Command::SUCCESS;
         }
 
-        // Group by (source_locale, target_locale)
+        // Group by (source_locale, target_locale, engine): one request names one engine.
         // Each entry is [text, str_code] rather than a bare string, so the code survives the
         // grouping and chunking and can be sent alongside its text. A parallel array keyed by
         // position would be the same information carried in two places waiting to drift.
-        $groups = []; // [$src][$target] = list<array{0:string text, 1:string code}>
+        $groups = []; // "src|tgt|engine" => array{src, tgt, engine:?string, texts: list<array{0:string text, 1:string code}>}
+        $totalTexts = 0;
         foreach ($rows as $r) {
             $tgt = trim((string) ($r['target_locale'] ?? ''));
             $src = trim((string) ($r['source_locale'] ?? ''));
@@ -223,20 +246,19 @@ final class LinguaPushBabelCommand
             if ('' === $tgt || '' === $src || '' === $txt) {
                 continue;
             }
-            $groups[$src][$tgt][] = [$txt, $code];
+            $rowEngine = '' !== (string) ($r['engine'] ?? '') ? (string) $r['engine'] : null;
+            $eng = $engine ?? $rowEngine ?? $this->linguaClient->defaultEngine;
+            $key = $tgt.'|'.$src.'|'.($eng ?? '');
+            $groups[$key] ??= ['src' => $src, 'tgt' => $tgt, 'engine' => $eng, 'texts' => []];
+            $groups[$key]['texts'][] = [$txt, $code];
+            ++$totalTexts;
         }
-
-        $totalTexts = 0;
-        foreach ($groups as $byTarget) {
-            foreach ($byTarget as $texts) {
-                $totalTexts += count($texts);
-            }
-        }
+        ksort($groups);
 
         $io->writeln(sprintf(
-            'Found <info>%d</info> untranslated texts across <info>%d</info> (src,target) groups.',
+            'Found <info>%d</info> untranslated texts across <info>%d</info> (src,target,engine) groups.',
             $totalTexts,
-            $this->countGroups($groups)
+            \count($groups)
         ));
 
         // Narrate each request while it is in flight. A push of a few thousand strings is
@@ -258,10 +280,11 @@ final class LinguaPushBabelCommand
         $totalAccepted = 0;
         $totalQueued = 0;
         $totalMissing = 0;
+        $totalMarked = 0;
         $hadError = false;
 
-        foreach ($this->sortGroupsByTargetThenSource($groups) as [$src, $tgt, $texts]) {
-            $io->section(sprintf('Target %s (from %s) — %d texts', $tgt, $src, count($texts)));
+        foreach ($groups as ['src' => $src, 'tgt' => $tgt, 'engine' => $groupEngine, 'texts' => $texts]) {
+            $io->section(sprintf('Target %s (from %s) via %s — %d texts', $tgt, $src, $groupEngine ?? 'server default', count($texts)));
 
             foreach (array_chunk($texts, $batch) as $chunk) {
                 $r = $this->sendBatch(
@@ -269,7 +292,7 @@ final class LinguaPushBabelCommand
                     $src,
                     [$tgt],
                     array_column($chunk, 0),
-                    $engine,
+                    $groupEngine,
                     $transport,
                     $forceDispatch,
                     $showServer,
@@ -284,9 +307,15 @@ final class LinguaPushBabelCommand
                 $totalQueued += $r['queued'];
                 $totalMissing += $r['missing'];
                 $hadError = $hadError || null !== $r['error'];
+                if (null === $r['error'] && null !== $trClass) {
+                    $totalMarked += $this->markDispatched($trClass, $tgt, array_column($chunk, 1));
+                }
             }
         }
 
+        if (null !== $trClass) {
+            $io->writeln(sprintf('Marked <info>%d</info> rows dispatched.', $totalMarked));
+        }
         $io->newLine();
 
         if ($hadError || ($strict && ($totalAccepted + $totalQueued) === 0)) {
@@ -446,42 +475,6 @@ final class LinguaPushBabelCommand
         $parts = preg_split('/[,\s]+/', $targets) ?: [];
 
         return array_values(array_unique(array_filter(array_map('trim', $parts))));
-    }
-
-    /**
-     * @param array<string, array<string, list<string>>> $groups
-     */
-    private function countGroups(array $groups): int
-    {
-        $n = 0;
-        foreach ($groups as $byTarget) {
-            $n += count($byTarget);
-        }
-
-        return $n;
-    }
-
-    /**
-     * @param array<string, array<string, list<string>>> $groups
-     *
-     * @return list<array{0:string,1:string,2:list<string>}>
-     */
-    private function sortGroupsByTargetThenSource(array $groups): array
-    {
-        $flat = [];
-        foreach ($groups as $src => $byTarget) {
-            foreach ($byTarget as $tgt => $texts) {
-                $flat[] = [$src, $tgt, $texts];
-            }
-        }
-
-        usort($flat, static function (array $a, array $b): int {
-            $cmp = strcmp($a[1], $b[1]);
-
-            return 0 !== $cmp ? $cmp : strcmp($a[0], $b[0]);
-        });
-
-        return $flat;
     }
 
     /**
